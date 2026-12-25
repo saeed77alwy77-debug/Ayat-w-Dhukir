@@ -1,0 +1,6 @@
+keystore/
+tools/
+build/
+*.keystore
+*.jks
+keystore-password.txt

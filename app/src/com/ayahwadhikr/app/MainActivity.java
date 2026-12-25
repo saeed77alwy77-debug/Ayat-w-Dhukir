@@ -25,6 +25,7 @@ import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -35,13 +36,21 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.FilterInputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.List;
 
 public class MainActivity extends Activity {
 
+    // نسخة مضمّنة كاملة: كل بيانات التطبيق داخل ملف APK نفسه
+    // (المصحف والتفسير والأذان والحالات)، تعمل دون نت من أول تثبيت.
+    private static final String APP_HOST = "appassets.androidplatform.net";
     private static final String APP_URL =
-        "https://muse.ai/s/ttbyq-dhkr-wmsbh-wqran-axw6xyvltqxq3m/nnW_9xb9iHARPsTym31k38O0sdZbh91Dp2n91AY-LhI";
+        "https://" + APP_HOST + "/assets/www/index.html";
     private static final int REQ_PERMISSIONS = 1001;
     private static final int REQ_FILE_CHOOSER = 1002;
 
@@ -119,14 +128,14 @@ public class MainActivity extends Activity {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         TextView title = new TextView(this);
-        title.setText("لا يوجد اتصال بالإنترنت");
+        title.setText("تعذّر فتح التطبيق");
         title.setTextColor(Color.parseColor("#F5D67B"));
         title.setTextSize(24);
         title.setGravity(Gravity.CENTER);
         layout.addView(title);
 
         TextView body = new TextView(this);
-        body.setText("تطبيق «آية وذكر» يحتاج اتصالاً بالإنترنت ليعمل.\nتحقق من اتصالك ثم حاول مرة أخرى.");
+        body.setText("حدث خلل لحظي في فتح التطبيق.\nحاول مرة أخرى.");
         body.setTextColor(Color.WHITE);
         body.setTextSize(17);
         body.setGravity(Gravity.CENTER);
@@ -164,13 +173,22 @@ public class MainActivity extends Activity {
         settings.setUseWideViewPort(true);
         settings.setBuiltInZoomControls(false);
         settings.setDisplayZoomControls(false);
-        settings.setCacheMode(WebSettings.LOAD_DEFAULT);
+        settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
         settings.setUserAgentString(settings.getUserAgentString() + " AyahWaDhikrAndroid/1.0");
 
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
 
         webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                String host = request.getUrl().getHost();
+                if (APP_HOST.equals(host)) {
+                    return serveAsset(request);
+                }
+                return super.shouldInterceptRequest(view, request);
+            }
+
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 String url = request.getUrl().toString();
@@ -286,13 +304,116 @@ public class MainActivity extends Activity {
     private GeolocationPermissions.Callback pendingGeoCallback;
 
     private void loadApp() {
-        if (!isOnline()) {
-            hideSplash();
-            offlineView.setVisibility(View.VISIBLE);
-            return;
-        }
+        // البيانات كلها داخل التطبيق: يُفتح فوراً دون نت
         offlineView.setVisibility(View.GONE);
         webView.loadUrl(APP_URL);
+    }
+
+    /** يقدّم ملفات التطبيق المضمّنة من داخل APK، مع دعم طلب نطاق
+     *  البايتات الذي تقرأ به حزم المصحف والتفسير والأذان أجزاءها. */
+    private WebResourceResponse serveAsset(WebResourceRequest request) {
+        String path = request.getUrl().getPath();
+        if (path == null) path = "/assets/www/index.html";
+        if (path.endsWith("/actions") || path.contains("/_viewer")) {
+            String body = "{\"data\":{\"settings\":{},\"counters\":[],\"feed\":null,\"ok\":true,\"deleted\":0,\"version\":0},\"ok\":false}";
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Content-Type", "application/json; charset=utf-8");
+            return new WebResourceResponse("application/json", "utf-8", 200, "OK",
+                headers, new java.io.ByteArrayInputStream(body.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        }
+        String assetPath = path.startsWith("/assets/") ? path.substring("/assets/".length()) : path.substring(1);
+        if (assetPath.isEmpty() || assetPath.endsWith("/")) assetPath += "index.html";
+        try {
+            InputStream in = getAssets().open(assetPath);
+            long total = in.available();
+            // available() لملف مضمّن غير مضغوط يساوي طوله الكامل
+            String range = request.getRequestHeaders() != null
+                ? request.getRequestHeaders().get("Range") : null;
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Accept-Ranges", "bytes");
+            headers.put("Cache-Control", "no-store");
+            String mime = mimeType(assetPath);
+            if (range != null && range.startsWith("bytes=")) {
+                String[] parts = range.substring(6).split("-", 2);
+                long start = parts[0].isEmpty() ? 0 : Long.parseLong(parts[0]);
+                long end = (parts.length < 2 || parts[1].isEmpty())
+                    ? total - 1 : Math.min(Long.parseLong(parts[1]), total - 1);
+                if (start < 0 || start > end || start >= total) {
+                    in.close();
+                    headers.put("Content-Range", "bytes */" + total);
+                    return new WebResourceResponse(mime, null, 416, "Range Not Satisfiable",
+                        headers, new java.io.ByteArrayInputStream(new byte[0]));
+                }
+                long length = end - start + 1;
+                skipFully(in, start);
+                headers.put("Content-Range", "bytes " + start + "-" + end + "/" + total);
+                headers.put("Content-Length", String.valueOf(length));
+                return new WebResourceResponse(mime, null, 206, "Partial Content",
+                    headers, new LimitedInputStream(in, length));
+            }
+            headers.put("Content-Length", String.valueOf(total));
+            return new WebResourceResponse(mime, null, 200, "OK", headers, in);
+        } catch (Exception e) {
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Content-Type", "text/plain; charset=utf-8");
+            return new WebResourceResponse("text/plain", "utf-8", 404, "Not Found",
+                headers, new java.io.ByteArrayInputStream(new byte[0]));
+        }
+    }
+
+    private static void skipFully(InputStream in, long count) throws IOException {
+        long remaining = count;
+        while (remaining > 0) {
+            long skipped = in.skip(remaining);
+            if (skipped <= 0) {
+                if (in.read() == -1) break;
+                skipped = 1;
+            }
+            remaining -= skipped;
+        }
+    }
+
+    private static String mimeType(String path) {
+        String p = path.toLowerCase();
+        if (p.endsWith(".html")) return "text/html";
+        if (p.endsWith(".js")) return "text/javascript";
+        if (p.endsWith(".css")) return "text/css";
+        if (p.endsWith(".json")) return "application/json";
+        if (p.endsWith(".png")) return "image/png";
+        if (p.endsWith(".jpg") || p.endsWith(".jpeg")) return "image/jpeg";
+        if (p.endsWith(".webp")) return "image/webp";
+        if (p.endsWith(".svg")) return "image/svg+xml";
+        if (p.endsWith(".woff2")) return "font/woff2";
+        if (p.endsWith(".mp3")) return "audio/mpeg";
+        return "application/octet-stream";
+    }
+
+    private static class LimitedInputStream extends FilterInputStream {
+        private long remaining;
+        LimitedInputStream(InputStream in, long length) {
+            super(in);
+            this.remaining = length;
+        }
+        @Override public int read() throws IOException {
+            if (remaining <= 0) return -1;
+            int r = super.read();
+            if (r != -1) remaining--;
+            return r;
+        }
+        @Override public int read(byte[] b, int off, int len) throws IOException {
+            if (remaining <= 0) return -1;
+            int r = super.read(b, off, (int) Math.min(len, remaining));
+            if (r > 0) remaining -= r;
+            return r;
+        }
+        @Override public long skip(long n) throws IOException {
+            long skipped = super.skip(Math.min(n, remaining));
+            remaining -= skipped;
+            return skipped;
+        }
+        @Override public int available() throws IOException {
+            return (int) Math.min(super.available(), remaining);
+        }
     }
 
     private boolean isOnline() {
